@@ -1,0 +1,139 @@
+# ---------------------------------------------------------------------
+# Python cache / build artifacts
+# ---------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+
+# ---------------------------------------------------------------------
+# Virtual environments
+# ---------------------------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+
+# ---------------------------------------------------------------------
+# Jupyter
+# ---------------------------------------------------------------------
+.ipynb_checkpoints/
+
+# ---------------------------------------------------------------------
+# Testing / linting / type checking
+# ---------------------------------------------------------------------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---------------------------------------------------------------------
+# OS / editor files
+# ---------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# ---------------------------------------------------------------------
+# Environment / secrets
+# ---------------------------------------------------------------------
+.env
+.env.*
+
+# ---------------------------------------------------------------------
+# Large raw CAMELS data
+# Keep small curated/worked data, but do not track full raw timeseries.
+# ---------------------------------------------------------------------
+data/raw/basin_timeseries_v1p2_metForcing_obsFlow/
+data/raw/*.zip
+data/raw/*.tar
+data/raw/*.tar.gz
+data/raw/*.gz
+
+# Allow small raw metadata / benchmark files if present.
+!data/raw/531_basin_ids.txt
+!data/raw/camels_clim.txt
+!data/raw/camels_geol.txt
+!data/raw/camels_hydro.txt
+!data/raw/camels_soil.txt
+!data/raw/camels_topo.txt
+!data/raw/camels_vege.txt
+
+# ---------------------------------------------------------------------
+# Interim data
+# Ignore by default, but allow selected useful lightweight files.
+# ---------------------------------------------------------------------
+data/interim/*
+!data/interim/.gitkeep
+!data/interim/benchmark_531_attributes.csv
+!data/interim/basin_inventory.csv
+!data/interim/global_ols_basin_nse.csv
+!data/interim/global_ridge_basin_nse.csv
+
+# ---------------------------------------------------------------------
+# Curated workable data
+# Keep this folder tracked if you create lightweight runnable data.
+# Example:
+# data/worked/single_basin/01013500.csv
+# ---------------------------------------------------------------------
+!data/worked/
+!data/worked/**
+
+# ---------------------------------------------------------------------
+# Logs
+# Keep folder structure only; ignore log contents.
+# ---------------------------------------------------------------------
+logs/*
+!logs/.gitkeep
+
+# ---------------------------------------------------------------------
+# Outputs
+# Keep folder structure only; ignore generated results/figures contents.
+# ---------------------------------------------------------------------
+outputs/*
+!outputs/.gitkeep
+!outputs/single_basin/
+!outputs/single_basin/.gitkeep
+!outputs/single_basin/01013500/
+!outputs/single_basin/01013500/.gitkeep
+!outputs/single_basin/01013500/results/
+!outputs/single_basin/01013500/results/.gitkeep
+!outputs/single_basin/01013500/figures/
+!outputs/single_basin/01013500/figures/.gitkeep
+
+# ---------------------------------------------------------------------
+# Model artifacts / checkpoints
+# ---------------------------------------------------------------------
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.pkl
+*.pickle
+*.joblib
+
+# ---------------------------------------------------------------------
+# Large scientific / generated files
+# ---------------------------------------------------------------------
+*.h5
+*.hdf5
+*.nc
+*.npy
+*.npz
+*.parquet
+*.feather
+
+# ---------------------------------------------------------------------
+# Temporary files
+# ---------------------------------------------------------------------
+*.tmp
+*.temp
+*.bak
+*.swp
