@@ -161,6 +161,7 @@ class PatchTSTSingleBasin(nn.Module):
         dim_feedforward: int,
         dropout: float,
         static_proj_size: int = 32,
+        pool_mode: str = "mean",
     ):
         super().__init__()
 
@@ -209,6 +210,8 @@ class PatchTSTSingleBasin(nn.Module):
         )
 
         # We flatten channel representations after transformer pooling.
+        self.pool_mode = pool_mode
+
         self.head = nn.Sequential(
             nn.Linear(dynamic_input_size * d_model + static_proj_size, d_model),
             nn.ReLU(),
@@ -242,8 +245,14 @@ class PatchTSTSingleBasin(nn.Module):
 
         encoded = self.encoder(tokens)      # [B*C, N, d_model]
 
-        # Mean pool over patches.
-        pooled = encoded.mean(dim=1)        # [B*C, d_model]
+        # Pool over patches.
+        # "mean": treats all patches equally (good for B — no recency bias needed).
+        # "last": uses the most-recent patch only (good for A — preserves the
+        #         lag-1 qobs signal which mean-pooling dilutes across 365 days).
+        if self.pool_mode == "last":
+            pooled = encoded[:, -1, :]      # [B*C, d_model]
+        else:
+            pooled = encoded.mean(dim=1)    # [B*C, d_model]
 
         # [B, C*d_model]
         pooled = pooled.view(b, c, self.d_model).reshape(b, c * self.d_model)
@@ -402,7 +411,7 @@ def evaluate_model(model, loader) -> Tuple[pd.DataFrame, Dict]:
     return pred_df, scores
 
 
-def make_model(cfg: Dict, dynamic_dim: int, static_dim: int) -> PatchTSTSingleBasin:
+def make_model(cfg: Dict, dynamic_dim: int, static_dim: int, mode: str = "B") -> PatchTSTSingleBasin:
     return PatchTSTSingleBasin(
         seq_len=cfg["seq_len"],
         dynamic_input_size=dynamic_dim,
@@ -414,6 +423,7 @@ def make_model(cfg: Dict, dynamic_dim: int, static_dim: int) -> PatchTSTSingleBa
         n_layers=cfg["n_layers"],
         dim_feedforward=cfg["dim_feedforward"],
         dropout=cfg["dropout"],
+        pool_mode="last" if mode == "A" else "mean",
     ).to(DEVICE)
 
 
@@ -432,7 +442,7 @@ def train_candidate(
     train_loader = make_loader(train_pack, static_vec, cfg["batch_size"], shuffle=True)
     val_loader = make_loader(val_pack, static_vec, cfg["batch_size"], shuffle=False)
 
-    model = make_model(cfg, dynamic_dim=dynamic_dim, static_dim=static_dim)
+    model = make_model(cfg, dynamic_dim=dynamic_dim, static_dim=static_dim, mode=mode)
 
     optimizer = torch.optim.Adam(
         model.parameters(),
@@ -499,7 +509,7 @@ def train_final_model(
     train_loader = make_loader(train_pack, static_vec, cfg["batch_size"], shuffle=True)
     test_loader = make_loader(test_pack, static_vec, cfg["batch_size"], shuffle=False)
 
-    model = make_model(cfg, dynamic_dim=dynamic_dim, static_dim=static_dim)
+    model = make_model(cfg, dynamic_dim=dynamic_dim, static_dim=static_dim, mode=mode)
 
     optimizer = torch.optim.Adam(
         model.parameters(),

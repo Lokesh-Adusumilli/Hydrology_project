@@ -344,7 +344,8 @@ def fit_forecast_sarimax(
     trend: str,
 ):
     """
-    Fit SARIMAX and forecast the whole forecast period.
+    Fit SARIMAX and forecast the whole forecast period (multi-step).
+    Safe for B-variant (order=(0,0,0)) because there is no integration to diverge.
     """
     model = SARIMAX(
         endog=train_y,
@@ -365,6 +366,55 @@ def fit_forecast_sarimax(
     return res, np.asarray(pred, dtype=float)
 
 
+def fit_onestep_sarimax(
+    train_y: pd.Series,
+    train_exog: pd.DataFrame,
+    forecast_y: pd.Series,
+    forecast_exog: pd.DataFrame,
+    order: Tuple[int, int, int],
+    trend: str,
+):
+    """
+    Fit SARIMAX on training data, then compute 1-step-ahead predictions on the
+    forecast period by running the Kalman filter over train+forecast with the
+    trained (frozen) parameters.
+
+    fittedvalues = E[y_t | y_{t-1}, ..., y_1, params], so the filter sees each
+    actual observation before predicting the next day — exactly what the A-variant
+    promises (gauged basin with daily observation access).
+
+    This avoids the divergence caused by multi-step integration (d>0) over a
+    15-year horizon.
+    """
+    train_model = SARIMAX(
+        endog=train_y,
+        exog=train_exog,
+        order=order,
+        seasonal_order=(0, 0, 0, 0),
+        trend=trend,
+        enforce_stationarity=False,
+        enforce_invertibility=False,
+    )
+    res = train_model.fit(disp=False, maxiter=MAXITER)
+
+    full_y    = pd.concat([train_y,    forecast_y])
+    full_exog = pd.concat([train_exog, forecast_exog])
+
+    full_model = SARIMAX(
+        endog=full_y,
+        exog=full_exog,
+        order=order,
+        seasonal_order=(0, 0, 0, 0),
+        trend=trend,
+        enforce_stationarity=False,
+        enforce_invertibility=False,
+    )
+    full_res = full_model.filter(res.params)
+
+    pred = full_res.fittedvalues.iloc[len(train_y):]
+    return res, np.asarray(pred, dtype=float)
+
+
 def evaluate_config(
     base_df: pd.DataFrame,
     cfg: Dict,
@@ -373,9 +423,13 @@ def evaluate_config(
     train_end: str,
     forecast_start: str,
     forecast_end: str,
+    variant: str = "B",
 ) -> Dict:
     """
     Fit/evaluate one candidate config on the requested validation or test interval.
+
+    variant="B": multi-step forecast (safe — order is always (0,0,0))
+    variant="A": 1-step-ahead Kalman filter using actual observations
     """
     feat_df, exog_cols = add_exogenous_features(base_df, cfg)
 
@@ -388,13 +442,23 @@ def evaluate_config(
         forecast_end=forecast_end,
     )
 
-    res, pred = fit_forecast_sarimax(
-        train_y=train_df["qobs_mm"],
-        train_exog=train_exog,
-        forecast_exog=forecast_exog,
-        order=order,
-        trend=cfg["trend"],
-    )
+    if variant == "A":
+        res, pred = fit_onestep_sarimax(
+            train_y=train_df["qobs_mm"],
+            train_exog=train_exog,
+            forecast_y=forecast_df["qobs_mm"],
+            forecast_exog=forecast_exog,
+            order=order,
+            trend=cfg["trend"],
+        )
+    else:
+        res, pred = fit_forecast_sarimax(
+            train_y=train_df["qobs_mm"],
+            train_exog=train_exog,
+            forecast_exog=forecast_exog,
+            order=order,
+            trend=cfg["trend"],
+        )
 
     scores = metric_dict(forecast_df["qobs_mm"].values, pred)
 
@@ -411,9 +475,13 @@ def forecast_final(
     cfg: Dict,
     order: Tuple[int, int, int],
     pred_col: str,
+    variant: str = "B",
 ) -> Tuple[pd.DataFrame, Dict]:
     """
     Fit on full training period and evaluate on final test period.
+
+    variant="B": multi-step forecast
+    variant="A": 1-step-ahead Kalman filter using actual test observations
     """
     feat_df, exog_cols = add_exogenous_features(base_df, cfg)
 
@@ -426,13 +494,23 @@ def forecast_final(
         forecast_end=TEST_END,
     )
 
-    res, pred = fit_forecast_sarimax(
-        train_y=train_df["qobs_mm"],
-        train_exog=train_exog,
-        forecast_exog=test_exog,
-        order=order,
-        trend=cfg["trend"],
-    )
+    if variant == "A":
+        res, pred = fit_onestep_sarimax(
+            train_y=train_df["qobs_mm"],
+            train_exog=train_exog,
+            forecast_y=test_df["qobs_mm"],
+            forecast_exog=test_exog,
+            order=order,
+            trend=cfg["trend"],
+        )
+    else:
+        res, pred = fit_forecast_sarimax(
+            train_y=train_df["qobs_mm"],
+            train_exog=train_exog,
+            forecast_exog=test_exog,
+            order=order,
+            trend=cfg["trend"],
+        )
 
     pred_df = pd.DataFrame({
         "date": test_df.index.astype(str),
@@ -524,6 +602,7 @@ def _eval_b_worker(base_df: pd.DataFrame, cfg: Dict) -> Dict:
             train_end=HPO_TRAIN_END,
             forecast_start=VAL_START,
             forecast_end=VAL_END,
+            variant="B",
         )
         row.update(scores)
         row["status"] = "ok"
@@ -564,6 +643,7 @@ def _eval_a_worker(base_df: pd.DataFrame, cfg: Dict, order: Tuple[int, int, int]
             train_end=HPO_TRAIN_END,
             forecast_start=VAL_START,
             forecast_end=VAL_END,
+            variant="A",
         )
         row.update(scores)
         row["status"] = "ok"
@@ -802,6 +882,7 @@ def run_sarimax_ab():
         cfg=best_b_cfg,
         order=B_ORDER,
         pred_col="sarimax_B",
+        variant="B",
     )
 
     pred_a, info_a = forecast_final(
@@ -809,6 +890,7 @@ def run_sarimax_ab():
         cfg=best_a_cfg,
         order=best_a_order,
         pred_col="sarimax_A",
+        variant="A",
     )
 
     pred_a_path = RESULTS_DIR / "sarimax_A_predictions.csv"

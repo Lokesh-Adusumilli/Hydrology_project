@@ -1,0 +1,3 @@
+model,variant,target_memory,p,d,q,prcp_lag_max,temp_lag_max,vp_lag_max,prcp_roll_windows,temp_roll_windows,vp_roll_windows,fourier_order,trend,test_nse,test_smape,test_rmse,test_mae,test_aic,test_bic
+sarimax_A,A,allowed,3,0,0,7,30,3,7|14|30,14|30,7,9,c,0.9938712439976212,5.410369774592034,0.1609961608895013,0.06024684292304308,-7009.99109015101,-6309.548649354432
+sarimax_B,B,forbidden,0,0,0,7,7,7,3|7|14|30,14|30,,10,c,0.7184548441398424,54.75509959646146,1.0911975542642145,0.6765001712630881,14305.511221900406,14721.83492734178

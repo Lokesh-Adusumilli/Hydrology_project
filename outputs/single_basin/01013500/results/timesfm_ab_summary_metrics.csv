@@ -1,0 +1,2 @@
+model,variant,rollout,test_nse,test_smape,test_rmse,test_mae,context_len,chunk_horizon,requested_xreg_mode,actual_modes_used
+timesfm_A,A,observed_1step,0.9934748368021953,4.103183455922195,0.16612119372200415,0.05893210050238975,512,1,plain,plain

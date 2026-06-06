@@ -1,0 +1,3 @@
+model,nse,smape,rmse,mae,best_val_nse,final_epochs,best_config
+lstm_B,0.8167387249691425,34.51350991645228,0.8803689282944166,0.5090428561925464,0.8866097232647521,5,"{'seq_len': 365, 'hidden_size': 64, 'num_layers': 2, 'dropout': 0.2, 'lr': 0.0005, 'weight_decay': 1e-05, 'batch_size': 64}"
+lstm_A,0.9938972658643853,5.861537768528632,0.1606540134252695,0.07917973083474707,0.9975081953540251,11,"{'seq_len': 365, 'hidden_size': 256, 'num_layers': 1, 'dropout': 0.0, 'lr': 0.001, 'weight_decay': 0.0, 'batch_size': 64}"
