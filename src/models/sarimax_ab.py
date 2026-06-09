@@ -36,6 +36,7 @@ import sys
 import warnings
 from dataclasses import dataclass, asdict
 from datetime import datetime
+from multiprocessing import Pool
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 
@@ -52,6 +53,8 @@ from src.data.load_camels import load_basin
 # ---------------------------------------------------------------------
 # Global settings
 # ---------------------------------------------------------------------
+
+N_WORKERS = min(os.cpu_count() or 1, 20)
 
 TRAIN_START = "1980-10-01"
 TRAIN_END   = "1995-09-30"
@@ -77,19 +80,6 @@ ROLL_WINDOWS_TEMP = [7, 30]
 
 FOURIER_PERIOD = 365.25
 FOURIER_ORDER = 2
-
-# Small AIC search space for A-track
-AIC_ORDER_GRID = [
-    (0, 0, 0),
-    (1, 0, 0),
-    (0, 0, 1),
-    (1, 0, 1),
-    (2, 0, 0),
-    (0, 1, 0),
-    (1, 1, 0),
-    (0, 1, 1),
-    (1, 1, 1),
-]
 
 # Fixed plotting basins across all runs.
 # Replace these with your preferred canonical 5 if needed.
@@ -216,11 +206,10 @@ def save_run_metadata(run_id: str, run_dir: Path):
         "roll_windows_temp": ROLL_WINDOWS_TEMP,
         "fourier_period": FOURIER_PERIOD,
         "fourier_order": FOURIER_ORDER,
-        "aic_order_grid": AIC_ORDER_GRID,
         "fixed_plot_basins": FIXED_PLOT_BASINS,
         "plot_start": PLOT_START,
         "plot_end": PLOT_END,
-        "note": "A uses endogenous ARIMA structure; B uses exogenous-memory only.",
+        "note": "A = ARIMA(0,0,0) + exog memory + Fourier + qobs_lag1. B = same without qobs_lag1.",
     }
     with open(run_dir / "config.json", "w") as f:
         json.dump(meta, f, indent=2)
@@ -287,22 +276,30 @@ def get_exog_columns(df: pd.DataFrame) -> List[str]:
 # Basin data prep
 # ---------------------------------------------------------------------
 
-def prepare_basin_data(gauge_id: str) -> Tuple[pd.DataFrame, pd.DataFrame, List[str]]:
+def prepare_basin_data(gauge_id: str, variant: str) -> Tuple[pd.DataFrame, pd.DataFrame, List[str]]:
     """
     Load one basin and prepare train/test data.
+
+    A adds qobs_lag1 to exog so the model has 1-step target memory.
+    B uses forcing memory + Fourier only (no streamflow in features).
+    Both use ARIMA(0,0,0) — Fourier terms already handle seasonality.
     """
     df = load_basin(gauge_id)
     df = add_exogenous_memory_features(df)
 
     exog_cols = get_exog_columns(df)
 
+    if variant == "A":
+        df["qobs_lag1"] = df["qobs_mm"].shift(1)
+        exog_cols = exog_cols + ["qobs_lag1"]
+
     df = df[~df["qobs_mm"].isna()].copy()
 
     train_df = df.loc[TRAIN_START:TRAIN_END].copy()
-    test_df = df.loc[TEST_START:TEST_END].copy()
+    test_df  = df.loc[TEST_START:TEST_END].copy()
 
     train_df = train_df.dropna(subset=exog_cols + ["qobs_mm"])
-    test_df = test_df.dropna(subset=exog_cols + ["qobs_mm"])
+    test_df  = test_df.dropna(subset=exog_cols  + ["qobs_mm"])
 
     return train_df, test_df, exog_cols
 
@@ -311,15 +308,21 @@ def prepare_basin_data(gauge_id: str) -> Tuple[pd.DataFrame, pd.DataFrame, List[
 # B-track: target-memory forbidden
 # ---------------------------------------------------------------------
 
-def fit_sarimax_b(train_df: pd.DataFrame,
-                  test_df: pd.DataFrame,
-                  exog_cols: List[str]):
+def fit_sarimax(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    exog_cols: List[str],
+) -> Tuple[object, pd.Series]:
     """
-    B-track: no endogenous ARIMA memory.
+    Single ARIMA(0,0,0) fit with exogenous regressors.
 
-    Note:
-        This still has rich exogenous memory because the exogenous variables
-        include lags and rolling summaries.
+    Used for both A and B — the only difference is which columns are in exog_cols:
+      B: forcing memory features + Fourier terms
+      A: same + qobs_lag1 (explicit 1-step target memory)
+
+    d=0 means no integration so multi-step forecasting is safe.
+    qobs_lag1 in A's exog gives true 1-step-ahead semantics: the regressor
+    value at test day t is the observed qobs at t-1, known at prediction time.
     """
     model = SARIMAX(
         endog=train_df["qobs_mm"],
@@ -330,62 +333,9 @@ def fit_sarimax_b(train_df: pd.DataFrame,
         enforce_stationarity=False,
         enforce_invertibility=False,
     )
-
     res = model.fit(disp=False, maxiter=200)
-
-    pred = res.get_forecast(
-        steps=len(test_df),
-        exog=test_df[exog_cols]
-    ).predicted_mean
-
+    pred = res.get_forecast(steps=len(test_df), exog=test_df[exog_cols]).predicted_mean
     return res, pred
-
-
-# ---------------------------------------------------------------------
-# A-track: target-memory allowed
-# ---------------------------------------------------------------------
-
-def fit_sarimax_a(train_df: pd.DataFrame,
-                  test_df: pd.DataFrame,
-                  exog_cols: List[str]):
-    """
-    A-track: endogenous ARIMA memory + exogenous memory features.
-
-    Uses a small AIC search over ARIMA orders.
-    """
-    best_res = None
-    best_order = None
-    best_aic = np.inf
-
-    for order in AIC_ORDER_GRID:
-        try:
-            model = SARIMAX(
-                endog=train_df["qobs_mm"],
-                exog=train_df[exog_cols],
-                order=order,
-                seasonal_order=(0, 0, 0, 0),
-                trend="c",
-                enforce_stationarity=False,
-                enforce_invertibility=False,
-            )
-            res = model.fit(disp=False, maxiter=200)
-
-            if np.isfinite(res.aic) and res.aic < best_aic:
-                best_aic = res.aic
-                best_order = order
-                best_res = res
-        except Exception:
-            continue
-
-    if best_res is None:
-        raise RuntimeError("No SARIMAX-A order converged for this basin")
-
-    pred = best_res.get_forecast(
-        steps=len(test_df),
-        exog=test_df[exog_cols]
-    ).predicted_mean
-
-    return best_res, pred, best_order, best_aic
 
 
 # ---------------------------------------------------------------------
@@ -399,16 +349,17 @@ def run_one_basin_ab(gauge_id: str) -> Tuple[BasinResult, BasinResult, pd.DataFr
     Returns:
         basin_a, basin_b, pred_df_a, pred_df_b
     """
-    train_df, test_df, exog_cols = prepare_basin_data(gauge_id)
+    train_b, test_b, exog_b = prepare_basin_data(gauge_id, "B")
+    train_a, test_a, exog_a = prepare_basin_data(gauge_id, "A")
 
-    if len(train_df) < 365 or len(test_df) < 365:
+    if len(train_b) < 365 or len(test_b) < 365:
         raise RuntimeError(f"Too few rows after preprocessing for basin {gauge_id}")
 
     # -------------------------
     # B-track
     # -------------------------
-    res_b, pred_b = fit_sarimax_b(train_df, test_df, exog_cols)
-    nse_b = nse(test_df["qobs_mm"].values, pred_b.values)
+    res_b, pred_b = fit_sarimax(train_b, test_b, exog_b)
+    nse_b = nse(test_b["qobs_mm"].values, pred_b.values)
 
     basin_b = BasinResult(
         gauge_id=gauge_id,
@@ -416,41 +367,41 @@ def run_one_basin_ab(gauge_id: str) -> Tuple[BasinResult, BasinResult, pd.DataFr
         nse=nse_b,
         best_order=(0, 0, 0),
         aic=float(res_b.aic) if np.isfinite(res_b.aic) else None,
-        n_train=len(train_df),
-        n_test=len(test_df),
+        n_train=len(train_b),
+        n_test=len(test_b),
         status="ok"
     )
 
     pred_df_b = pd.DataFrame({
         "gauge_id": gauge_id,
         "variant": "B",
-        "date": test_df.index,
-        "y_true": test_df["qobs_mm"].values,
+        "date": test_b.index,
+        "y_true": test_b["qobs_mm"].values,
         "y_pred": pred_b.values,
     })
 
     # -------------------------
     # A-track
     # -------------------------
-    res_a, pred_a, best_order_a, best_aic_a = fit_sarimax_a(train_df, test_df, exog_cols)
-    nse_a = nse(test_df["qobs_mm"].values, pred_a.values)
+    res_a, pred_a = fit_sarimax(train_a, test_a, exog_a)
+    nse_a = nse(test_a["qobs_mm"].values, pred_a.values)
 
     basin_a = BasinResult(
         gauge_id=gauge_id,
         variant="A",
         nse=nse_a,
-        best_order=best_order_a,
-        aic=float(best_aic_a) if np.isfinite(best_aic_a) else None,
-        n_train=len(train_df),
-        n_test=len(test_df),
+        best_order=(0, 0, 0),
+        aic=float(res_a.aic) if np.isfinite(res_a.aic) else None,
+        n_train=len(train_a),
+        n_test=len(test_a),
         status="ok"
     )
 
     pred_df_a = pd.DataFrame({
         "gauge_id": gauge_id,
         "variant": "A",
-        "date": test_df.index,
-        "y_true": test_df["qobs_mm"].values,
+        "date": test_a.index,
+        "y_true": test_a["qobs_mm"].values,
         "y_pred": pred_a.values,
     })
 
@@ -543,6 +494,26 @@ def plot_basin_ab(predictions: pd.DataFrame,
 
 
 # ---------------------------------------------------------------------
+# Multiprocessing worker (must be top-level for pickling)
+# ---------------------------------------------------------------------
+
+def _basin_worker(gauge_id: str) -> Dict:
+    """Run one basin A+B; return a result dict that is always picklable."""
+    warnings.filterwarnings("ignore")
+    try:
+        basin_a, basin_b, pred_df_a, pred_df_b = run_one_basin_ab(gauge_id)
+        return {
+            "status": "ok",
+            "basin_a": basin_a,
+            "basin_b": basin_b,
+            "pred_a":  pred_df_a,
+            "pred_b":  pred_df_b,
+        }
+    except Exception as e:
+        return {"status": "failed", "gauge_id": gauge_id, "error": str(e)}
+
+
+# ---------------------------------------------------------------------
 # Main experiment
 # ---------------------------------------------------------------------
 
@@ -557,30 +528,28 @@ def run_sarimax_ab_on_benchmark():
     predictions_long: List[pd.DataFrame] = []
     failures: List[Dict[str, str]] = []
 
-    print(f"[INFO] Run ID: {run_id}")
-    print(f"[INFO] Run dir: {run_dir}")
-    print(f"[INFO] Loaded benchmark basin IDs: {len(basin_ids)}")
-    print("[INFO] Running SARIMAX A/B basin-by-basin")
-    print("[INFO] A = target-memory allowed")
-    print("[INFO] B = target-memory forbidden")
-    print("[INFO] Both A and B include rich exogenous memory features")
+    print(f"[INFO] Run ID:    {run_id}")
+    print(f"[INFO] Run dir:   {run_dir}")
+    print(f"[INFO] Basins:    {len(basin_ids)}")
+    print(f"[INFO] Workers:   {N_WORKERS} (multiprocessing Pool)")
+    print("[INFO] A = ARIMA(0,0,0) + exog memory + Fourier + qobs_lag1")
+    print("[INFO] B = ARIMA(0,0,0) + exog memory + Fourier")
 
-    for i, gid in enumerate(tqdm(basin_ids, desc="Fitting SARIMAX A/B"), start=1):
-        try:
-            basin_a, basin_b, pred_df_a, pred_df_b = run_one_basin_ab(gid)
-
-            results_a.append(basin_a)
-            results_b.append(basin_b)
-            predictions_long.append(pred_df_a)
-            predictions_long.append(pred_df_b)
-
-            if i % 25 == 0:
-                print(f"[STATUS] Completed {i}/{len(basin_ids)} basins")
-
-        except Exception as e:
-            failures.append({"gauge_id": gid, "error": str(e)})
-            if len(failures) <= 10:
-                print(f"[WARN] Basin {gid} failed: {e}")
+    with Pool(processes=N_WORKERS) as pool:
+        for result in tqdm(
+            pool.imap_unordered(_basin_worker, basin_ids),
+            total=len(basin_ids),
+            desc="SARIMAX A/B",
+        ):
+            if result["status"] == "ok":
+                results_a.append(result["basin_a"])
+                results_b.append(result["basin_b"])
+                predictions_long.append(result["pred_a"])
+                predictions_long.append(result["pred_b"])
+            else:
+                failures.append({"gauge_id": result["gauge_id"], "error": result["error"]})
+                if len(failures) <= 10:
+                    print(f"[WARN] Basin {result['gauge_id']} failed: {result['error']}")
 
     summary_a = summarize_results(results_a, "SARIMAX-A (target-memory allowed)")
     summary_b = summarize_results(results_b, "SARIMAX-B (target-memory forbidden)")

@@ -458,11 +458,16 @@ def candidate_configs() -> List[Dict]:
     ]
 
 
-def search_timesfm_a(
+def search_timesfm_variant(
     model,
     df: pd.DataFrame,
     static_vals: Dict[str, float],
+    variant: str,
 ) -> Tuple[Dict, pd.DataFrame]:
+    """HPO over context_len for either variant. chunk_horizon=1 and plain mode for both."""
+    if variant not in {"A", "B"}:
+        raise ValueError("variant must be A or B")
+
     context_df, val_df = split_context_and_forecast(
         df=df,
         context_start=HPO_TRAIN_START,
@@ -473,8 +478,12 @@ def search_timesfm_a(
 
     rows = []
 
+    label = (
+        "observed-refresh" if variant == "A"
+        else "self-fed rollout (NOT comparable to LSTM-B/XGBoost-B)"
+    )
     print("\n" + "=" * 120)
-    print("TimesFM-A validation search (context_len sweep, chunk_horizon=1, plain)")
+    print(f"TimesFM-{variant} validation search ({label}, context_len sweep)")
     print("=" * 120)
 
     for trial_id, cfg in enumerate(candidate_configs(), start=1):
@@ -484,13 +493,14 @@ def search_timesfm_a(
                 context_df=context_df,
                 forecast_df=val_df,
                 static_vals=static_vals,
-                variant="A",
+                variant=variant,
                 context_len=cfg["context_len"],
                 chunk_horizon=cfg["chunk_horizon"],
                 xreg_mode=cfg["xreg_mode"],
             )
 
-            scores = metric_dict(pred_df["y_true"], pred_df["timesfm_A"])
+            pred_col = f"timesfm_{variant}"
+            scores = metric_dict(pred_df["y_true"], pred_df[pred_col])
             actual_modes = "|".join(sorted(pred_df["actual_mode_used"].astype(str).unique()))
 
             rows.append({
@@ -520,7 +530,7 @@ def search_timesfm_a(
 
     valid = hpo_df[hpo_df["status"] == "ok"].dropna(subset=["val_nse"]).copy()
     if len(valid) == 0:
-        raise RuntimeError("No valid TimesFM-A configs.")
+        raise RuntimeError(f"No valid TimesFM-{variant} configs.")
 
     valid = valid.sort_values(["val_nse", "val_smape"], ascending=[False, True])
     best = valid.iloc[0].to_dict()
@@ -534,6 +544,14 @@ def search_timesfm_a(
     hpo_df = hpo_df.sort_values(["status", "val_nse", "val_smape"], ascending=[True, False, True])
 
     return best_cfg, hpo_df
+
+
+def search_timesfm_a(model, df: pd.DataFrame, static_vals: Dict[str, float]) -> Tuple[Dict, pd.DataFrame]:
+    return search_timesfm_variant(model, df, static_vals, "A")
+
+
+def search_timesfm_b(model, df: pd.DataFrame, static_vals: Dict[str, float]) -> Tuple[Dict, pd.DataFrame]:
+    return search_timesfm_variant(model, df, static_vals, "B")
 
 
 # ---------------------------------------------------------------------
@@ -582,48 +600,41 @@ def final_forecast_variant(
     return pred_df, info
 
 
-def plot_timesfm_a(pred_a: pd.DataFrame) -> pd.DataFrame:
-    merged = pred_a[["date", "y_true", "timesfm_A"]].copy()
+def plot_timesfm_ab(pred_a: pd.DataFrame, pred_b: pd.DataFrame) -> pd.DataFrame:
+    a = pred_a[["date", "y_true", "timesfm_A"]].copy()
+    b = pred_b[["date", "timesfm_B"]].copy()
+    merged = a.merge(b, on="date", how="inner")
     merged["date"] = pd.to_datetime(merged["date"])
 
     merged_path = RESULTS_DIR / "timesfm_ab_predictions.csv"
     merged.to_csv(merged_path, index=False)
 
-    # Full plot
-    plt.figure(figsize=(16, 7))
-    plt.plot(merged["date"], merged["y_true"], label="Actual", linewidth=2.0)
-    plt.plot(merged["date"], merged["timesfm_A"], label="TimesFM-A (1-step)", linewidth=1.2)
-    plt.title(f"TimesFM-A 1-step-ahead | Basin {BASIN_ID}")
-    plt.xlabel("Date")
-    plt.ylabel("qobs_mm")
-    plt.legend()
-    plt.tight_layout()
-    full_path = FIGURES_DIR / f"timesfm_ab_full_{BASIN_ID}.png"
-    plt.savefig(full_path, dpi=200, bbox_inches="tight")
-    plt.close()
+    for zoom_only in (False, True):
+        data = (
+            merged[
+                (merged["date"] >= pd.to_datetime(PLOT_START)) &
+                (merged["date"] <= pd.to_datetime(PLOT_END))
+            ]
+            if zoom_only else merged
+        )
+        suffix = "zoom" if zoom_only else "full"
+        title_suffix = f" | {PLOT_START} to {PLOT_END}" if zoom_only else ""
 
-    # Zoom plot
-    zoom = merged[
-        (merged["date"] >= pd.to_datetime(PLOT_START)) &
-        (merged["date"] <= pd.to_datetime(PLOT_END))
-    ]
-
-    plt.figure(figsize=(16, 7))
-    plt.plot(zoom["date"], zoom["y_true"], label="Actual", linewidth=2.0)
-    plt.plot(zoom["date"], zoom["timesfm_A"], label="TimesFM-A (1-step)", linewidth=1.2)
-    plt.title(f"TimesFM-A Zoom | Basin {BASIN_ID} | {PLOT_START} to {PLOT_END}")
-    plt.xlabel("Date")
-    plt.ylabel("qobs_mm")
-    plt.legend()
-    plt.tight_layout()
-    zoom_path = FIGURES_DIR / f"timesfm_ab_zoom_{BASIN_ID}.png"
-    plt.savefig(zoom_path, dpi=200, bbox_inches="tight")
-    plt.close()
+        plt.figure(figsize=(16, 7))
+        plt.plot(data["date"], data["y_true"], label="Actual", linewidth=2.0)
+        plt.plot(data["date"], data["timesfm_A"], label="TimesFM-A (observed 1-step)", linewidth=1.2)
+        plt.plot(data["date"], data["timesfm_B"], label="TimesFM-B (self-fed 1-step)", linewidth=1.2, linestyle="--")
+        plt.title(f"TimesFM A/B | Basin {BASIN_ID}{title_suffix}")
+        plt.xlabel("Date")
+        plt.ylabel("qobs_mm")
+        plt.legend()
+        plt.tight_layout()
+        path = FIGURES_DIR / f"timesfm_ab_{suffix}_{BASIN_ID}.png"
+        plt.savefig(path, dpi=200, bbox_inches="tight")
+        plt.close()
+        print(f"[INFO] Saved {path}")
 
     print(f"[INFO] Saved TimesFM predictions: {merged_path}")
-    print(f"[INFO] Saved TimesFM full plot: {full_path}")
-    print(f"[INFO] Saved TimesFM zoom plot: {zoom_path}")
-
     return merged
 
 
@@ -632,12 +643,30 @@ def plot_timesfm_a(pred_a: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------
 
 def run_timesfm_a():
+    """A-only runner (observed 1-step-ahead). Called by run_timesfm_ab internally."""
+    set_seed(SEED)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+
+    df, static_vals = load_timesfm_frame(BASIN_ID)
+    model = load_timesfm_model()
+
+    best_a_cfg, a_hpo_df = search_timesfm_a(model=model, df=df, static_vals=static_vals)
+    a_hpo_df.to_csv(RESULTS_DIR / "timesfm_A_hpo_trials.csv", index=False)
+
+    pred_a, info_a = final_forecast_variant(model=model, df=df, static_vals=static_vals, variant="A", cfg=best_a_cfg)
+    pred_a.to_csv(RESULTS_DIR / "timesfm_A_predictions.csv", index=False)
+
+    return model, df, static_vals, pred_a, info_a, a_hpo_df
+
+
+def run_timesfm_ab():
     set_seed(SEED)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
 
     print("=" * 120)
-    print(f"Single-basin TimesFM 2.5 benchmark for basin {BASIN_ID}")
+    print(f"Single-basin TimesFM 2.5 A/B benchmark for basin {BASIN_ID}")
     print("=" * 120)
 
     df, static_vals = load_timesfm_frame(BASIN_ID)
@@ -646,66 +675,44 @@ def run_timesfm_a():
     print(f"[INFO] Rows loaded: {len(df)}")
     print(f"[INFO] Train split: {TRAIN_START} to {TRAIN_END}")
     print(f"[INFO] Test split:  {TEST_START} to {TEST_END}")
-    print(f"[INFO] Candidate configs: {len(candidate_configs())} (context_len sweep only)")
+    print(f"[INFO] Candidate configs per variant: {len(candidate_configs())}")
 
-    best_a_cfg, a_hpo_df = search_timesfm_a(
-        model=model,
-        df=df,
-        static_vals=static_vals,
-    )
-    a_hpo_path = RESULTS_DIR / "timesfm_A_hpo_trials.csv"
-    a_hpo_df.to_csv(a_hpo_path, index=False)
+    best_a_cfg, a_hpo_df = search_timesfm_variant(model=model, df=df, static_vals=static_vals, variant="A")
+    best_b_cfg, b_hpo_df = search_timesfm_variant(model=model, df=df, static_vals=static_vals, variant="B")
 
-    pred_a, info_a = final_forecast_variant(
-        model=model,
-        df=df,
-        static_vals=static_vals,
-        variant="A",
-        cfg=best_a_cfg,
-    )
+    a_hpo_df.to_csv(RESULTS_DIR / "timesfm_A_hpo_trials.csv", index=False)
+    b_hpo_df.to_csv(RESULTS_DIR / "timesfm_B_hpo_trials.csv", index=False)
 
-    pred_a_path = RESULTS_DIR / "timesfm_A_predictions.csv"
-    pred_a.to_csv(pred_a_path, index=False)
+    pred_a, info_a = final_forecast_variant(model=model, df=df, static_vals=static_vals, variant="A", cfg=best_a_cfg)
+    pred_b, info_b = final_forecast_variant(model=model, df=df, static_vals=static_vals, variant="B", cfg=best_b_cfg)
 
-    metrics_df = pd.DataFrame([{
-        "model": "timesfm_A",
-        "variant": "A",
-        "rollout": "observed_1step",
-        "test_nse": info_a["nse"],
-        "test_smape": info_a["smape"],
-        "test_rmse": info_a["rmse"],
-        "test_mae": info_a["mae"],
-        "context_len": info_a["context_len"],
-        "chunk_horizon": info_a["chunk_horizon"],
-        "requested_xreg_mode": info_a["requested_xreg_mode"],
-        "actual_modes_used": info_a["actual_modes_used"],
-    }])
+    pred_a.to_csv(RESULTS_DIR / "timesfm_A_predictions.csv", index=False)
+    pred_b.to_csv(RESULTS_DIR / "timesfm_B_predictions.csv", index=False)
 
-    metrics_path = RESULTS_DIR / "timesfm_ab_summary_metrics.csv"
-    metrics_df.to_csv(metrics_path, index=False)
+    metrics_df = pd.DataFrame([
+        {
+            "model": "timesfm_A", "variant": "A", "rollout": "observed_1step",
+            "test_nse": info_a["nse"], "test_smape": info_a["smape"],
+            "test_rmse": info_a["rmse"], "test_mae": info_a["mae"],
+            "context_len": info_a["context_len"], "chunk_horizon": info_a["chunk_horizon"],
+        },
+        {
+            "model": "timesfm_B", "variant": "B", "rollout": "self_fed_1step",
+            "test_nse": info_b["nse"], "test_smape": info_b["smape"],
+            "test_rmse": info_b["rmse"], "test_mae": info_b["mae"],
+            "context_len": info_b["context_len"], "chunk_horizon": info_b["chunk_horizon"],
+        },
+    ]).sort_values("test_nse", ascending=False)
 
-    merged = plot_timesfm_a(pred_a)
+    metrics_df.to_csv(RESULTS_DIR / "timesfm_ab_summary_metrics.csv", index=False)
 
-    display_cols = [
-        "model", "variant", "rollout",
-        "test_nse", "test_smape", "test_rmse", "test_mae",
-        "context_len", "chunk_horizon", "requested_xreg_mode", "actual_modes_used",
-    ]
-    table_print(metrics_df[display_cols], "TIMESFM FINAL TEST METRICS")
+    merged = plot_timesfm_ab(pred_a, pred_b)
 
-    hpo_display_cols = [
-        "context_len", "chunk_horizon", "xreg_mode",
-        "actual_modes_used", "val_nse", "val_smape", "val_rmse", "val_mae", "status",
-    ]
-    table_print(a_hpo_df[hpo_display_cols], "TIMESFM-A VALIDATION CONFIGS")
+    display_cols = ["model", "variant", "rollout", "test_nse", "test_smape", "test_rmse", "test_mae", "context_len", "chunk_horizon"]
+    table_print(metrics_df[display_cols], "TIMESFM A/B FINAL TEST METRICS")
 
-    print(f"[INFO] Saved TimesFM-A HPO: {a_hpo_path}")
-    print(f"[INFO] Saved TimesFM metrics: {metrics_path}")
-    print(f"[INFO] Saved TimesFM-A predictions: {pred_a_path}")
+    hpo_cols = ["context_len", "chunk_horizon", "xreg_mode", "val_nse", "val_smape", "status"]
+    table_print(a_hpo_df[hpo_cols], "TIMESFM-A VALIDATION CONFIGS")
+    table_print(b_hpo_df[hpo_cols], "TIMESFM-B VALIDATION CONFIGS")
 
     return metrics_df, merged
-
-
-# Keep the old name as an alias so external callers don't break.
-def run_timesfm_ab():
-    return run_timesfm_a()

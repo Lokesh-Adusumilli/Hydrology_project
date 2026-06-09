@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import random
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -556,8 +557,9 @@ def train_one_model(ab_mode: str = "B"):
     print(f"[INFO] LSTM-{ab_mode} train samples: {len(train_ds)}")
     print(f"[INFO] LSTM-{ab_mode} test samples:  {len(test_ds)}")
 
-    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
-    test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+    _nw = min(8, os.cpu_count() or 1)
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True,  num_workers=_nw, pin_memory=torch.cuda.is_available(), persistent_workers=_nw > 0)
+    test_loader  = DataLoader(test_ds,  batch_size=BATCH_SIZE, shuffle=False, num_workers=_nw, pin_memory=torch.cuda.is_available(), persistent_workers=_nw > 0)
 
     input_size = len(feature_cols) + static_dim
     model = LSTMModel(input_size=input_size).to(DEVICE)
